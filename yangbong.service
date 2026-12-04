@@ -1,15 +1,35 @@
 [Unit]
-Description=Yangbong-i Asset Rebalancing Bot
-After=network.target
+Description=Yangbong AI portfolio rebalancing (authorized real account)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=3
 
 [Service]
 Type=simple
 User=ubuntu
-WorkingDirectory=/home/ubuntu/yang-bong-i
-ExecStart=/home/ubuntu/yang-bong-i/.venv/bin/python3 -u main.py
-Environment=ENV_PASSWORD=alzk_720035^^
-Restart=always
-RestartSec=10
+WorkingDirectory=/home/ubuntu/trading-bots/yangbong-live
+ExecStart=/home/ubuntu/trading-bots/yangbong-live/.venv/bin/python runtime_run.py
+Restart=on-failure
+RestartSec=300
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=YANGBONG_READ_ONLY=0
+Environment=YANGBONG_ALLOW_ORDERS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=MPLBACKEND=Agg
+Environment=MPLCONFIGDIR=/home/ubuntu/trading-bots/yangbong-live/data/matplotlib
+UMask=0077
+Nice=10
+CPUWeight=50
+MemoryHigh=400M
+MemoryMax=650M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/trading-bots/yangbong-live
 
 [Install]
 WantedBy=multi-user.target

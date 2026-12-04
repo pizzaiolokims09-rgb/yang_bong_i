@@ -1,9 +1,22 @@
 import yfinance as yf
 import pandas as pd
 import logging
+import asyncio
+import math
+
+def validate_market_data(data):
+    required={'NIKKEI225','CSI300','K200TR','NASDAQ100','NIFTY50','DIVIDEND_DOW','GOLD','US_10Y','DXY','VIX'}
+    if not isinstance(data,dict) or required-set(data):raise ValueError('Incomplete market data')
+    for name in required:
+        price=float(data[name].get('price',0))
+        if not math.isfinite(price) or price<=0 or data[name].get('error'):raise ValueError('Invalid market indicator: '+name)
 
 class MarketDataProvider:
     def __init__(self):
+        from pathlib import Path
+        cache=Path(__file__).resolve().parent/'data/yfinance_cache'
+        cache.mkdir(parents=True,exist_ok=True,mode=0o700)
+        yf.set_tz_cache_location(str(cache))
         # 9개 자산 및 주요 매크로 지표 티커 (Yahoo Finance 기준)
         self.tickers = {
             "NIKKEI225": "^N225",
@@ -28,7 +41,7 @@ class MarketDataProvider:
         for name, ticker in self.tickers.items():
             try:
                 asset = yf.Ticker(ticker)
-                hist = asset.history(period="5d")
+                hist = await asyncio.to_thread(asset.history,period="5d",timeout=10)
                 if not hist.empty:
                     current_price = hist['Close'].iloc[-1]
                     prev_price = hist['Close'].iloc[-2] if len(hist) > 1 else current_price
@@ -56,12 +69,11 @@ class MarketDataProvider:
         # 2차 시간 지연 검증 (Time-delay Verification)
         if suspicious_assets:
             logging.info("⏳ 데이터 이상 의심 상태 발동: 120초(2분) 대기 후 교차 검증을 시작합니다.")
-            import asyncio
             await asyncio.sleep(120)
             
             for name, ticker, prev_price, original_change in suspicious_assets:
                 asset = yf.Ticker(ticker)
-                hist = asset.history(period="1d")
+                hist = await asyncio.to_thread(asset.history,period="1d",timeout=10)
                 if not hist.empty:
                     new_price = hist['Close'].iloc[-1]
                     new_change = (new_price / prev_price - 1) * 100

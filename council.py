@@ -111,7 +111,7 @@ class MultiAssetCouncil:
                 return ""
                 
             except requests.exceptions.RequestException as e:
-                logging.warning(f"Gemini API 네트워크 오류 또는 타임아웃 발생 (시도 {attempt+1}): {e}")
+                logging.warning(f"Gemini API 네트워크 오류 또는 타임아웃 발생 (시도 {attempt+1}): {type(e).__name__}")
                 if attempt < max_retries - 1:
                     time.sleep(10 * (attempt + 1))
                 else:
@@ -237,7 +237,7 @@ class MultiAssetCouncil:
                     except (TypeError, ValueError):
                         logging.warning(f"[AI 응답 검증] 비중 값이 숫자가 아님: {k}={v} (무시)")
                 total_w = sum(clean_weights.values())
-                if not clean_weights or not (90.0 <= total_w <= 110.0):
+                if not clean_weights or not (abs(total_w - 100.0) <= 0.001) or any(not __import__("math").isfinite(v) or v < 0 or v > 100 for v in clean_weights.values()):
                     logging.error(f"[AI 응답 검증 실패] REBALANCE 비중이 비었거나 합계 이상({total_w:.1f}%). 안전을 위해 HOLD로 강등합니다.")
                     return {
                         "action": "HOLD",

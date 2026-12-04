@@ -45,8 +45,8 @@ class StateManager:
                     if "gemini_daily_call_date" not in data: data["gemini_daily_call_date"] = ""
                     if "kis_consecutive_failures" not in data: data["kis_consecutive_failures"] = 0
                     return data
-            except:
-                pass
+            except Exception as exc:
+                raise ValueError('Invalid state file; explicit recovery required') from exc
         return {
             "seed_amount": 0,
             "protected_amount": 0,
@@ -74,8 +74,9 @@ class StateManager:
         }
 
     def save_state(self):
-        with open(self.state_file, 'w', encoding='utf-8') as f:
-            json.dump(self.state, f, indent=2, ensure_ascii=False)
+        from trader.safety import atomic_write_json
+        atomic_write_json(self.state_file,self.state)
+
 
     def trigger_panic(self):
         self.state["is_emergency_stop"] = True

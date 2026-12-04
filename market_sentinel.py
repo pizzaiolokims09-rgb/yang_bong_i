@@ -108,24 +108,27 @@ class MarketSentinel:
                     break  # 첫 행이 당일 합계
 
             # 선물 투자자별 매매동향 조회
-            futures_data = await asyncio.to_thread(
-                self._kis_get,
-                "/uapi/domestic-stock/v1/quotations/inquire-investor",
-                "FHKST01010900",
-                {
-                    "FID_COND_MRKT_DIV_CODE": "F",   # F: 선물
-                    "FID_INPUT_ISCD": "0001",
-                    "FID_INPUT_DATE_1": today,
-                    "FID_INPUT_DATE_2": today,
-                    "FID_PERIOD_DIV_CODE": "D"
-                }
-            )
+            try:
+                futures_data = await asyncio.to_thread(
+                    self._kis_get,
+                    "/uapi/domestic-stock/v1/quotations/inquire-investor",
+                    "FHKST01010900",
+                    {
+                        "FID_COND_MRKT_DIV_CODE": "F",   # F: 선물
+                        "FID_INPUT_ISCD": "0001",
+                        "FID_INPUT_DATE_1": today,
+                        "FID_INPUT_DATE_2": today,
+                        "FID_PERIOD_DIV_CODE": "D"
+                    }
+                )
 
-            if "output" in futures_data:
-                for row in futures_data["output"]:
-                    frgn_qty = row.get("frgn_ntby_qty", "0")
-                    result["futures_net_buy"] = int(frgn_qty)
-                    break
+                if "output" in futures_data:
+                    for row in futures_data["output"]:
+                        frgn_qty = row.get("frgn_ntby_qty", "0")
+                        result["futures_net_buy"] = int(frgn_qty)
+                        break
+            except Exception as e:
+                logging.warning(f"[MarketSentinel] 선물 수급 조회 스킵 (미지원 또는 KIS 오류): {e}")
 
             # 임계값 검사: 현물 매수 > 1000억 AND 선물 매도 > 5000계약
             if (result["spot_net_buy"] > SPOT_NET_BUY_THRESHOLD and
@@ -405,24 +408,26 @@ class MarketSentinel:
 
             # 당일 데이터를 API로 가져와서 히스토리에 추가
             today_str = today.strftime("%Y%m%d")
-            futures_data = await asyncio.to_thread(
-                self._kis_get,
-                "/uapi/domestic-stock/v1/quotations/inquire-investor",
-                "FHKST01010900",
-                {
-                    "FID_COND_MRKT_DIV_CODE": "F",
-                    "FID_INPUT_ISCD": "0001",
-                    "FID_INPUT_DATE_1": today_str,
-                    "FID_INPUT_DATE_2": today_str,
-                    "FID_PERIOD_DIV_CODE": "D"
-                }
-            )
-
             today_net = 0
-            if "output" in futures_data:
-                for row in futures_data["output"]:
-                    today_net = int(row.get("frgn_ntby_qty", "0"))
-                    break
+            try:
+                futures_data = await asyncio.to_thread(
+                    self._kis_get,
+                    "/uapi/domestic-stock/v1/quotations/inquire-investor",
+                    "FHKST01010900",
+                    {
+                        "FID_COND_MRKT_DIV_CODE": "F",
+                        "FID_INPUT_ISCD": "0001",
+                        "FID_INPUT_DATE_1": today_str,
+                        "FID_INPUT_DATE_2": today_str,
+                        "FID_PERIOD_DIV_CODE": "D"
+                    }
+                )
+                if "output" in futures_data:
+                    for row in futures_data["output"]:
+                        today_net = int(row.get("frgn_ntby_qty", "0"))
+                        break
+            except Exception as e:
+                logging.warning(f"[MarketSentinel] 선물 누적수급 조회 스킵: {e}")
 
             # 히스토리에 오늘 데이터 업데이트 (중복 방지)
             date_key = today.strftime("%Y-%m-%d")

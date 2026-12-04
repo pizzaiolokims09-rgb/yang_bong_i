@@ -78,12 +78,19 @@ class YangbongBot:
         await self.app.bot.set_my_commands(commands)
         
         await self.app.start()
-        await self.app.updater.start_polling()
+        await self.app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
     async def send_notification(self, text):
         from config import TELEGRAM_CHAT_ID
         if TELEGRAM_CHAT_ID:
-            await self.app.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode='Markdown')
+            try:
+                await self.app.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode='Markdown')
+            except Exception as e:
+                logging.warning(f"Markdown send failed ({e}), falling back to plain text")
+                try:
+                    await self.app.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text)
+                except Exception as e2:
+                    logging.error(f"Telegram notification failed completely: {e2}")
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not self._is_authorized(update): return

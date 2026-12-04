@@ -2,6 +2,7 @@ import logging
 import asyncio
 from telegram_ui import YangbongBot
 from broker_kis import KISBroker, KISAPIError
+from trader.kis_client import KISAPIError as TraderKISAPIError
 from council import MultiAssetCouncil
 from data_provider import MarketDataProvider
 from state_manager import StateManager
@@ -77,6 +78,7 @@ async def handle_api_error(e, broker, bot, state_manager=None):
 
 async def run_market_surveillance(state_manager, broker, data_provider, council, bot, rebalancer):
     """15분마다 돌아가는 시장 가격 모니터링 및 배당금(DRIP) 스나이핑 백그라운드 태스크"""
+    if not state_manager.state.get('is_auto_mode',False) or not broker.execution_runtime.is_open():return
     try:
         if state_manager.state.get("is_emergency_stop", False):
             logging.warning("🚨 [긴급] 패닉 모드가 활성화되어 있습니다. 감시 태스크를 스킵합니다.")
@@ -167,110 +169,58 @@ async def run_market_surveillance(state_manager, broker, data_provider, council,
         # 스케줄 종료 후 메모리 최적화
         state_manager.optimize_memory()
             
-    except KISAPIError as e:
+    except (KISAPIError, TraderKISAPIError) as e:
         await handle_api_error(e, broker, bot, state_manager)
     except Exception as e:
         logging.error(f"Error in market surveillance task: {e}")
 
-async def run_daily_rebalance(state_manager, broker, data_provider, council, bot, rebalancer):
-    """매일 새벽 4시에 단 1번 실행되는 정규 리밸런싱 태스크"""
+async def run_daily_rebalance(state_manager,broker,data_provider,council,bot,rebalancer):
+    import asyncio
+    from rebalance_runtime import validate_weights
+    if state_manager.state.get('is_emergency_stop',False) or not state_manager.state.get('is_auto_mode',False):return
+    if not broker.execution_runtime.is_open():return
+    # A persisted STARTED state survives process restart and prevents a second daily decision.
+    day=broker.execution_runtime.day()
+    with broker.execution_runtime.lock:
+        if state_manager.state.get('daily_rebalance_date')==day:return
+        state_manager.state.update(daily_rebalance_date=day,daily_rebalance_status='STARTED')
+        state_manager.save_state()
     try:
-        if state_manager.state.get("is_emergency_stop", False):
-            return
-            
-        logging.info("👔 [스케줄링 태스크] 매일 1회 정규 AI 위원회를 소집합니다...")
-        market_data = await data_provider.get_latest_data(bot)
-        balance_data = broker.get_balance()
-        
-        decision = await council.generate_rebalance_decision(state_manager, market_data, balance_data)
-        
-        # 모든 결정 사항(REBALANCE, HOLD, CRISIS_RESOLVED)에 대해 AI 회의록 저장
-        if decision:
-            await state_manager.add_meeting_record(
-                decision['minutes'], 
-                summarizer_fn=council.summarize_instructions
-            )
-
-        if decision["action"] == "REBALANCE":
-            logging.info(f"Rebalancing Needed! Minutes: {decision['minutes']}")
-            state_manager.update_portfolio_config({"assets": decision["weights"]})
-            
-            if state_manager.state.get("is_auto_mode", False):
-                logging.info("Auto-mode: Executing rebalancing...")
-                orders, tlh_assets, skipped_dust_assets, price_zero_assets = rebalancer.calculate_orders(decision["weights"])
-                await rebalancer.execute_rebalancing(orders, tlh_assets)
-                
-                # [신규] 더스트 패스 및 전체 시드 상황 안내 (항상 보고)
-                try:
-                    min_seed_req = rebalancer.calculate_minimum_required_seed(decision["weights"])
-                    bal = broker.get_balance()
-                    short_amount = max(0, min_seed_req - bal["total_value"])
-                    
-                    report_msg = (f"📅 **[일일 AI 위원회 회의 결과 보고 (리밸런싱 완료)]**\n\n"
-                                  f"{decision['minutes']}\n\n"
-                                  f"━━━━━━━━━━━━━━━━━━\n\n")
-                    if skipped_dust_assets:
-                        dust_names = [a["name"] for a in skipped_dust_assets]
-                        report_msg += (f"💡 **[1주 단위 매매: 잔차(Dust) 스킵 안내]**\n"
-                                       f"배분 금액이 ETF 1주 단가보다 모자라, 다음 종목들은 매수 보류(Pass) 처리하였습니다:\n"
-                                       f"👉 `{', '.join(dust_names)}`\n\n")
-                    
-                    report_msg += (f"💰 **[포트폴리오 필요 자금 현황]**\n"
-                                   f"가장 비싼 주가/가장 적은 비중을 기준으로, 모든 종목을 비율대로 담기 위한 계좌 최소 규모는 약 **{min_seed_req:,.0f}원**입니다.\n")
-                    
-                    if short_amount > 0:
-                        report_msg += f"👉 따라서 현재 자산에서 약 **{short_amount:,.0f}원**을 추가 입금하시면 모든 톱니바퀴가 완벽히 맞물려 리밸런싱됩니다."
-                    else:
-                        report_msg += "✅ **현재 계좌 규모는 완벽한 리밸런싱을 수행하기에 충분히 여유롭습니다!**"
-                    
-                    # [신규] 자동 매매 이후 수익률 기록 (seed가 0보다 커야 함)
-                    seed = state_manager.state.get("seed_amount", 0)
-                    if seed > 0:
-                        p_rate = ((bal["total_value"] - seed) / seed) * 100
-                        state_manager.add_profit_history(p_rate)
-                        
-                    await bot.send_notification(report_msg)
-                except Exception as e:
-                    logging.error(f"리밸런싱 완료 알림 전송 중 에러 발생: {e}")
-            else:
-                report_msg = (f"📅 **[일일 AI 위원회 회의 결과 보고 (수동 모드)]**\n\n"
-                              f"비중 조절이 권고되었습니다. (수동 모드이므로 자동 매매되지 않습니다.)\n\n"
-                              f"💡 **위원회 판단 근거**:\n{decision['minutes']}")
-                await bot.send_notification(report_msg)
-        elif decision["action"] == "CRISIS_RESOLVED":
-            logging.info("🌞 [브레이크 해제] AI 위원회가 시장 안정을 선포했습니다. 모든 위기 모드를 해제합니다.")
-            state_manager.state["crisis_tickers"] = []
-            state_manager.save_state()
-            await bot.send_notification("🌞 **[변동성 브레이크 해제]**\n\nAI 위원회가 시장의 변동성이 잦아들고 추세가 회복되었다고 판단했습니다. 이제 모든 종목의 추가 매수 차단이 해제되었으며, 정상적인 리밸런싱 모드로 복구되었습니다.")
-        elif decision["action"] == "ERROR":
-            logging.error(f"AI 위원회 분석 실패: {decision['minutes']}")
-            report_msg = (f"🚨 **[AI 위원회 통신 장애]**\n\n"
-                          f"회장님, 현재 구글 Gemini AI 서버와 통신이 원활하지 않아 3번의 재시도(Flash 모델 우회 포함)에도 불구하고 리밸런싱 분석을 완료하지 못했습니다.\n\n"
-                          f"💡 **장애 원인**:\n{decision['minutes']}\n\n"
-                          f"기존 포트폴리오 비중을 유지(HOLD)하며, 다음 스케줄에 다시 시도하겠습니다.🙇‍♂️")
-            await bot.send_notification(report_msg)
+        market_data=await data_provider.get_latest_data(bot)
+        from data_provider import validate_market_data
+        validate_market_data(market_data)
+        balance_data=await asyncio.to_thread(broker.get_balance)
+        decision=await council.generate_rebalance_decision(state_manager,market_data,balance_data)
+        if not isinstance(decision,dict):raise ValueError('Invalid AI decision')
+        action=decision.get('action')
+        if action not in {'HOLD','REBALANCE','CRISIS_RESOLVED'}:raise ValueError('AI decision failed')
+        minutes=decision.get('minutes','')
+        await state_manager.add_meeting_record(minutes,summarizer_fn=council.summarize_instructions)
+        if action=='REBALANCE':
+            weights=validate_weights(decision.get('weights'),state_manager.portfolio_config['assets'])
+            # Snapshot the plan with the old managed universe before persisting new weights.
+            orders,tlh,dust,bad_prices=await asyncio.to_thread(rebalancer.calculate_orders,weights)
+            if bad_prices:raise ValueError('Incomplete price snapshot; no order allowed')
+            state_manager.update_portfolio_config({'assets':weights})
+            state_manager.state['last_rebalancing_plan']=decision;state_manager.save_state()
+            broker.execution_runtime.context='daily:'+day
+            results=await rebalancer.execute_rebalancing(orders,[])
+            status='FILLED' if results else 'NO_ORDERS'
+            text=f'📅 [일일 리밸런싱] {len(results)}개 주문 체결 확인 완료.\n{minutes}' if results else f'📅 [일일 리밸런싱] 정수 주수 기준 변경 주문 없음.\n{minutes}'
+        elif action=='CRISIS_RESOLVED':
+            state_manager.state['crisis_tickers']=[]
+            status='CRISIS_RESOLVED';text=f'📅 [AI 판단] 위기 상태 해제.\n{minutes}'
         else:
-            logging.info(f"Holding. Reason: {decision['minutes']}")
-            # [패치] 쿨다운 스킵과 정상 HOLD를 구분하여 알림
-            is_cooldown_skip = "쿨다운" in decision.get("minutes", "") or "할당량" in decision.get("minutes", "")
-            if is_cooldown_skip:
-                report_msg = (f"⏸️ [AI 위원회 일시 중단]\n\n"
-                              f"Gemini API 서버가 일시적으로 응답하지 않아(Rate Limit) 이번 회차 분석을 건너뛰었습니다.\n"
-                              f"기존 포트폴리오 비중을 유지(HOLD)하며, 5분 후 자동 복구됩니다.\n\n"
-                              f"(일일 호출 한도 문제가 아닌 Gemini 서버 측 순간 트래픽 제한입니다.)")
-            else:
-                report_msg = (f"📅 [일일 AI 위원회 회의 결과 보고]\n\n"
-                              f"AI 위원회의 분석 결과, 현재 포트폴리오 비중이 목표치와 매우 일치하여 이번 회차는 매매 없이 'HOLD(관망)'를 결정하였습니다.\n\n"
-                              f"💡 위원회 판단 근거:\n{decision['minutes']}")
-            await bot.send_notification(report_msg)
-            
-        # 스케줄 종료 후 메모리 최적화
-        state_manager.optimize_memory()
-            
-    except KISAPIError as e:
-        await handle_api_error(e, broker, bot, state_manager)
-    except Exception as e:
-        logging.error(f"Error in daily rebalance task: {e}")
+            status='HOLD';text=f'📅 [AI 판단] 기존 비중 유지.\n{minutes}'
+        state_manager.state['daily_rebalance_status']=status;state_manager.save_state()
+        await bot.send_notification(text)
+    except Exception as exc:
+        state_manager.state['daily_rebalance_status']='REVIEW_REQUIRED';state_manager.save_state()
+        logging.exception('Daily rebalance requires review: %s', exc)
+        await bot.send_notification('⚠️ 일일 리밸런싱을 중단했습니다. 미확인 주문이나 판단 오류를 점검해야 합니다. 자동 재주문은 하지 않습니다.')
+    finally:
+        broker.execution_runtime.context='direct'
+
 
 
 async def run_sentinel_scan(sentinel, state_manager, bot):
@@ -288,7 +238,7 @@ async def run_sentinel_scan(sentinel, state_manager, bot):
             f"알림 발송: {alerts}건, "
             f"가변 비중: {exposure_pct}%"
         )
-    except KISAPIError as e:
+    except (KISAPIError, TraderKISAPIError) as e:
         logging.error(f"⚠️ [MarketSentinel] KIS API 오류로 스캔 스킵: {e}")
         await bot.send_notification(
             f"⚠️ **[MarketSentinel API 오류]**\n"
@@ -319,121 +269,16 @@ async def send_expiry_alerts(bot):
     except Exception as e:
         logging.error(f"❌ [만기일 알림] 오류: {e}")
 
-async def retry_failed_orders(broker, state_manager, bot):
-    """15분 간격 앰뷸런스 로직 (실패한 매매 재시도)"""
-    from datetime import datetime
-    import pytz
-    
-    kst = pytz.timezone('Asia/Seoul')
-    now = datetime.now(kst)
-    # 장 마감 15:30 경과 후 남은 대기열 초기화
-    if now.hour >= 15 and now.minute >= 30:
-        if state_manager.get_retry_orders():
-            logging.info("장 마감 15:30 경과. 오늘 종가 동시호가로도 구출하지 못한 희귀 잔여 대기열을 초기화합니다.")
-            state_manager.clear_retry_orders()
-        return
-        
-    # 정규장 내(09:00~15:30)에만 구출 시도
-    if not (9 <= now.hour <= 15):
-        return
+async def retry_failed_orders(broker,state_manager,bot):
+    import asyncio
+    # Poll exact owned order IDs; never cancel/re-submit an ambiguous quantity.
+    if broker.execution_runtime.is_open():
+        await asyncio.to_thread(broker.execution_runtime.recover)
 
-    orders = state_manager.get_retry_orders()
-    if not orders:
-        return
-        
-    is_closing_auction = (now.hour == 15 and now.minute >= 20)
-    if is_closing_auction:
-        logging.critical(f"🎯 [동시호가 100% 체결 투하] 15:20 장마감 동시호가에 진입했습니다! 대기열의 {len(orders)}건을 종가 체결로 밀어넣습니다!")
-    else:
-        logging.info(f"🚑 [주문 앰뷸런스 출동] 실패 병동에 입원 중인 {len(orders)}건의 튕긴 주문을 재투입해봅니다.")
-        
-    for order in list(orders):
-        ticker = order["ticker"]
-        name = order["name"]
-        quantity = order["quantity"]
-        side = order["side"]
-        order_type = order.get("order_type", "01")
-        placed_at = order.get("placed_at")
-        
-        # [신규] 15분 경과 지정가 주문 강제 구출 로직
-        should_force_market = False
-        if order_type == "00" and placed_at:
-            now_kst = datetime.now(kst)
-            placed_dt = datetime.fromisoformat(placed_at)
-            # placed_at이 이미 KST aware라고 가정
-            if placed_dt.tzinfo is None:
-                placed_dt = kst.localize(placed_dt)
-                
-            elapsed = (now_kst - placed_dt).total_seconds()
-            if elapsed >= 900: # 15분(900초) 경과
-                should_force_market = True
-                
-        try:
-            if should_force_market:
-                logging.info(f"🚑 [지정가 타임아웃] {name} 종목이 15분간 체결되지 않아 취소 후 시장가로 강제 전환합니다.")
-                # 1. 기존 지정가 주문 취소
-                if order.get("odno") and order.get("org_no"):
-                    broker.cancel_order(order["odno"], order["org_no"])
-                # 2. 시장가로 재투입
-                res = broker.place_order(ticker, quantity, side, order_type="01")
-                msg = f"🎯 **[지정가->시장가 강제체결]**\n15분간 미체결된 **{name}** 지정가 주문을 취소하고, 시장가로 즉시 전환하여 체결을 완료했습니다!"
-            elif is_closing_auction:
-                res = broker.place_order(ticker, quantity, side, order_type="01")
-                msg = f"🎯 **[동시호가 구출 완료]**\n장마감 동시호가를 통해 **{name}({ticker})** {quantity}주 {side} 체결을 100% 보장 상태로 전송 완료했습니다! (대기열 삭제)"
-            else:
-                # 일반 재시도 (기존 방식 유지하되 시장가로 우선 시도)
-                res = broker.place_order(ticker, quantity, side, order_type="01")
-                msg = f"🚑 **[종목 구출 성공!]**\n시장의 유동성 거절/에러를 뚫고 15분 재시도 앰뷸런스가 **{name}({ticker})** {quantity}주 {side} 체결을 무사히 관철시켰습니다! (입원 명단에서 비웁니다)"
-            
-            await bot.send_notification(msg)
-            state_manager.remove_retry_order(ticker)
-            import asyncio
-            await asyncio.sleep(0.5)
-        except Exception as e:
-            logging.error(f"🚑 [구출 실패] {name}({ticker}) 재투입도 튕겼습니다. 원인: {str(e)}")
             # 실패 시 그대로 큐에 남겨둬 다음 사이클을 기다림
 
-async def main():
-    logging.info("Initializing Yangbong-i Bot (KIS + Gemini Version)...")
-    
-    # Initialize components
-    state_manager = StateManager()
-    broker = KISBroker(KIS_API_KEY, KIS_API_SECRET, f"{KIS_CANO}{KIS_ACNT_PRDT_CD}", KIS_IS_PAPER)
-    data_provider = MarketDataProvider()
-    council = MultiAssetCouncil(GEMINI_API_KEY, state_manager)
-    chat_parser = ChatParser(GEMINI_API_KEY, state_manager)
-    trend_hunter = TrendHunter(GEMINI_API_KEY, state_manager)
-    rebalancer = Rebalancer(broker, state_manager)
-    sentinel = MarketSentinel(broker)  # 신규: 시장 구조 감시 모듈
-    
-    bot = YangbongBot(
-        TELEGRAM_BOT_TOKEN, 
-        state_manager, 
-        broker, 
-        council, 
-        data_provider,
-        chat_parser,
-        rebalancer,
-        trend_hunter
-    )
-    
-    # 의존성 브로커 내부 주입 (Rate Limiter 연동용)
-    broker.state_manager = state_manager
-    broker.bot = bot
-    
-    # Auth broker
-    broker.auth()
-    
-    # 텔레그램 봇 비동기 실행 (이벤트 기반 대기)
-    await bot.start_polling()
-    
-    # K-API를 통한 데이터 강제 동기화 (복구 및 안전 부팅)
-    await rebalancer.boot_sequence_audit()
-    
-    logging.info("Yangbong-i is ready! Switching to Event-driven Async architecture.")
-    
-    # CPU 점유율 극소화를 위한 APScheduler 세팅 (한국 표준시 기준)
-    scheduler = AsyncIOScheduler(timezone=pytz.timezone('Asia/Seoul'))
+def build_scheduler(state_manager,broker,data_provider,council,bot,rebalancer,sentinel):
+    scheduler = AsyncIOScheduler(timezone=pytz.timezone('Asia/Seoul'),job_defaults={'max_instances':1,'coalesce':True,'misfire_grace_time':60})
     
     # [신규] 15분 간격 앰뷸런스 매매 재시도 스케줄 (가장 높은 우선도)
     scheduler.add_job(
@@ -500,7 +345,61 @@ async def main():
         id='expiry_alert_morning'
     )
     
+    return scheduler
+
+async def main():
+    logging.info("Initializing Yangbong-i Bot (KIS + Gemini Version)...")
+    
+    # Initialize components
+    state_manager = StateManager()
+    broker = KISBroker(KIS_API_KEY, KIS_API_SECRET, f"{KIS_CANO}{KIS_ACNT_PRDT_CD}", KIS_IS_PAPER)
+    from rebalance_runtime import make_runtime
+    broker.execution_runtime=make_runtime(broker,state_manager)
+
+    data_provider = MarketDataProvider()
+    council = MultiAssetCouncil(GEMINI_API_KEY, state_manager)
+    chat_parser = ChatParser(GEMINI_API_KEY, state_manager)
+    trend_hunter = TrendHunter(GEMINI_API_KEY, state_manager)
+    rebalancer = Rebalancer(broker, state_manager)
+    sentinel = MarketSentinel(broker)  # 신규: 시장 구조 감시 모듈
+    
+    bot = YangbongBot(
+        TELEGRAM_BOT_TOKEN, 
+        state_manager, 
+        broker, 
+        council, 
+        data_provider,
+        chat_parser,
+        rebalancer,
+        trend_hunter
+    )
+    
+    # 의존성 브로커 내부 주입 (Rate Limiter 연동용)
+    broker.state_manager = state_manager
+    broker.bot = bot
+    
+    # Auth broker
+    broker.auth()
+    
+    # 텔레그램 봇 비동기 실행 (이벤트 기반 대기)
+    await bot.start_polling()
+    
+    # K-API를 통한 데이터 강제 동기화 (복구 및 안전 부팅)
+    await rebalancer.boot_sequence_audit()
+    
+    logging.info("Yangbong-i is ready! Switching to Event-driven Async architecture.")
+    
+    # CPU 점유율 극소화를 위한 APScheduler 세팅 (한국 표준시 기준)
+    from migration_safety import orders_enabled
+    if not orders_enabled():
+        logging.info('Read-only migration: scheduled trading and AI tasks suspended; Telegram status available')
+        await asyncio.Event().wait()
+
+    scheduler = build_scheduler(state_manager,broker,data_provider,council,bot,rebalancer,sentinel)
+
     scheduler.start()
+    import json
+    logging.info("Scheduler ready: %s",json.dumps([{'id':j.id,'next':j.next_run_time.isoformat()} for j in scheduler.get_jobs()]))
     logging.info(
         "APScheduler has been started with Asia/Seoul timezone. "
         "Configured tasks: Surveillance(Mon-Fri 09-14:45, every 15m), "
